@@ -23,7 +23,11 @@ import (
 	"github.com/tus/tusd/v2/pkg/handler"
 )
 
-const maxUpload = 16 << 20
+const (
+	maxGPSUpload     = 16 << 20
+	maxMissionUpload = 80 << 20
+	missionFormat    = "mission-v1"
+)
 
 var uploadPath = regexp.MustCompile(`^/([0-9a-f]{32})$`)
 
@@ -66,12 +70,22 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPost && r.URL.Path == "/" {
-		if r.ContentLength != 0 || r.Header.Get("Upload-Defer-Length") != "1" ||
-			r.Header.Get("Upload-Length") != "" || r.Header.Get("Upload-Concat") != "" {
-			http.Error(w, "Expected an empty, deferred-length GPS upload", http.StatusBadRequest)
+		format := r.Header.Get("Telemetry-Format")
+		deferred := r.Header.Get("Upload-Defer-Length")
+		length := r.Header.Get("Upload-Length")
+		size, err := strconv.ParseInt(length, 10, 64)
+		mission := format == missionFormat && deferred == "" && err == nil &&
+			size > 0 && size <= maxMissionUpload
+		gps := format == "" && deferred == "1" && length == ""
+		if r.ContentLength != 0 || r.Header.Get("Upload-Concat") != "" || !(mission || gps) {
+			http.Error(w, "Invalid telemetry upload creation", http.StatusBadRequest)
 			return
 		}
-		r.Header.Set("Upload-Metadata", "probe "+base64.StdEncoding.EncodeToString([]byte(probe)))
+		metadata := "probe " + base64.StdEncoding.EncodeToString([]byte(probe))
+		if mission {
+			metadata += ",format " + base64.StdEncoding.EncodeToString([]byte(format))
+		}
+		r.Header.Set("Upload-Metadata", metadata)
 		s.uploads.ServeHTTP(w, r)
 		return
 	}
@@ -104,9 +118,18 @@ func (s server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.Method == http.MethodPatch {
+		format := info.MetaData["format"]
+		if format != missionFormat && (r.ContentLength < 0 ||
+			r.ContentLength > maxGPSUpload-info.Offset || r.Header.Get("Upload-Length") != "") {
+			http.Error(w, "GPS upload exceeds the rolling limit", http.StatusRequestEntityTooLarge)
+			return
+		}
 		w = receiptResponse{w, func(offset int64) bool {
 			// A disconnected probe can recover this receipt with an empty PATCH.
-			return s.ingest(context.WithoutCancel(r.Context()), id, probe, offset)
+			if format == missionFormat && offset != info.Size {
+				return false
+			}
+			return s.ingest(context.WithoutCancel(r.Context()), id, probe, offset, format)
 		}}
 	}
 	s.uploads.ServeHTTP(w, r)
@@ -116,10 +139,11 @@ type notice struct {
 	ID     string `json:"id"`
 	Probe  string `json:"probe"`
 	Offset int64  `json:"offset"`
+	Format string `json:"format,omitempty"`
 }
 
-func (s server) ingest(ctx context.Context, id, probe string, offset int64) bool {
-	payload, err := json.Marshal(notice{ID: id, Probe: probe, Offset: offset})
+func (s server) ingest(ctx context.Context, id, probe string, offset int64, format string) bool {
+	payload, err := json.Marshal(notice{ID: id, Probe: probe, Offset: offset, Format: format})
 	if err != nil {
 		return false
 	}
@@ -152,7 +176,7 @@ func newServer(root, hookURL, hookToken string, tokens map[string]string) (serve
 	store.UseIn(composer)
 	filelocker.New(root).UseIn(composer)
 	uploads, err := handler.NewHandler(handler.Config{
-		BasePath: "/", StoreComposer: composer, MaxSize: maxUpload,
+		BasePath: "/", StoreComposer: composer, MaxSize: maxMissionUpload,
 		RespectForwardedHeaders: true,
 		DisableDownload:         true,
 	})
