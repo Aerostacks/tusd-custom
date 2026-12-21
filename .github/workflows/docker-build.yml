@@ -3,6 +3,7 @@ name: Docker Build & Push
 on:
   push:
     branches: [main]
+    paths: ["Dockerfile", "hooks/**", "docker-build.sh", "justfile", ".github/workflows/docker-build.yml"]
 
 permissions:
   contents: read
